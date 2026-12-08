@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcp-files-analyst"
+version = "0.1.0"
+description = "A read-only, sandboxed MCP-style file analysis library: directory scans, text/CSV/JSON introspection, duplicate detection, and streaming statistics."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Di Shao" }]
+keywords = ["mcp", "file-analysis", "csv", "json", "sandbox", "duplicate-detection"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Topic :: Utilities",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/xx6708603-sys/mcp-files-analyst"
+
+[tool.setuptools.packages.find]
+where = ["src"]

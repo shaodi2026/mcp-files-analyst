@@ -37,6 +37,24 @@ from .errors import (
     SandboxViolationError,
     UnsupportedFormatError,
 )
+from .sniff import sniff_bytes
+from .textkit import (
+    canonical_snapshot_id,
+    compare_schema_dicts,
+    compile_search_matcher,
+    diff_snapshot_dicts,
+    jaccard_similarity,
+    near_duplicate_pairs,
+    parse_jsonl_lines,
+    parse_log_lines,
+    parse_markdown,
+    render_audit_json,
+    render_audit_markdown,
+    search_lines,
+    word_shingles,
+)
+
+__all__ = ["FileAnalyst", "word_shingles", "jaccard_similarity"]
 
 _CHUNK_SIZE = 65536
 _WORD_RE = re.compile(r"[A-Za-z0-9_]+")
@@ -533,6 +551,437 @@ class FileAnalyst:
             "unique_word_count": len(counter),
             "top_words": top_words,
         }
+
+
+    # ------------------------------------------------------------------
+    # Shared v2 helpers
+    # ------------------------------------------------------------------
+    def _read_text(self, path: str | os.PathLike[str]) -> tuple[Path, str, str]:
+        """Read a sandboxed text file, returning (resolved, text, encoding).
+
+        Binary files raise :class:`UnsupportedFormatError`, matching
+        the behaviour of :meth:`inspect_csv`.
+        """
+        resolved = self._require_file(path)
+        with resolved.open("rb") as fh:
+            sample = fh.read(8192)
+        encoding = _detect_encoding(sample)
+        if encoding == "binary":
+            raise UnsupportedFormatError(
+                f"File appears to be binary: {path!r}"
+            )
+        decode_encoding = "utf-8" if encoding == "utf-8-sig" else encoding
+        text = resolved.read_text(encoding=decode_encoding, errors="replace")
+        return resolved, text, encoding
+
+    def _read_lines(self, path: str | os.PathLike[str]) -> tuple[Path, list[str]]:
+        resolved, text, _encoding = self._read_text(path)
+        return resolved, text.splitlines()
+
+    def _candidate_files(
+        self, path: str | os.PathLike[str] = "."
+    ) -> list[Path]:
+        """Resolved files for *path*: itself if a file, else a scan.
+
+        The returned paths are sorted by sandbox-relative path so
+        every multi-file operation is deterministic.
+        """
+        resolved = self._resolve(path)
+        if not resolved.exists():
+            raise PathNotFoundAnalystError(f"Path does not exist: {path!r}")
+        if resolved.is_file():
+            return [resolved]
+        if not resolved.is_dir():
+            raise NotAFileErrorAnalyst(f"Path is not a file: {path!r}")
+        scan = self.scan_directory(path)
+        return [self._require_file(entry["path"]) for entry in scan["files"]]
+
+    @staticmethod
+    def _sample_is_binary(resolved: Path) -> bool:
+        with resolved.open("rb") as fh:
+            sample = fh.read(8192)
+        return _detect_encoding(sample) == "binary"
+
+    # ------------------------------------------------------------------
+    # Log inspection
+    # ------------------------------------------------------------------
+    def inspect_log(
+        self,
+        path: str | os.PathLike[str],
+        max_error_lines: int = 20,
+    ) -> dict[str, Any]:
+        """Inspect a log file: level counts, error lines, time range.
+
+        Levels DEBUG/INFO/WARN/ERROR/FATAL are matched on word
+        boundaries (``WARNING`` counts as ``WARN``, ``CRITICAL`` as
+        ``FATAL``). Error lines carry 1-based line numbers and are
+        capped at *max_error_lines*; the true total is always in
+        ``error_line_count``. The time range spans the earliest and
+        latest valid ISO-like timestamps (``YYYY-MM-DD[ T]HH:MM:SS``
+        or date-only). ``is_log`` is a heuristic flag for whether the
+        file looks like a log at all.
+        """
+        if max_error_lines < 0:
+            raise InvalidArgumentError("max_error_lines must be >= 0")
+        resolved, lines = self._read_lines(path)
+        result = parse_log_lines(lines, max_error_lines=max_error_lines)
+        result["path"] = self._relative(resolved)
+        result["size_bytes"] = resolved.stat().st_size
+        return result
+
+    # ------------------------------------------------------------------
+    # Markdown inspection
+    # ------------------------------------------------------------------
+    def inspect_markdown(
+        self, path: str | os.PathLike[str]
+    ) -> dict[str, Any]:
+        """Inspect a Markdown file: outline, links, images, fences.
+
+        Headings (ATX and Setext) are reported with level, text, and
+        1-based line number, plus per-level counts. Links and images
+        are extracted with their URLs and line numbers, including an
+        external (http/https) count. Fenced code blocks contribute a
+        language counter. Word, character, and line counts cover the
+        whole document.
+        """
+        resolved, text, _encoding = self._read_text(path)
+        result = parse_markdown(text)
+        result["path"] = self._relative(resolved)
+        result["size_bytes"] = resolved.stat().st_size
+        return result
+
+    # ------------------------------------------------------------------
+    # JSONL inspection
+    # ------------------------------------------------------------------
+    def inspect_jsonl(
+        self,
+        path: str | os.PathLike[str],
+        max_bad_lines: int = 20,
+    ) -> dict[str, Any]:
+        """Inspect a JSON Lines file without aborting on bad lines.
+
+        Each non-blank line is parsed as JSON. Bad lines are reported
+        with their 1-based line number and a short error message
+        (capped at *max_bad_lines* entries; ``bad_line_count`` is the
+        true total). Dict records contribute to a sorted top-level
+        key-frequency table; all records contribute to per-type
+        counts.
+        """
+        if max_bad_lines < 0:
+            raise InvalidArgumentError("max_bad_lines must be >= 0")
+        resolved, lines = self._read_lines(path)
+        result = parse_jsonl_lines(lines, max_bad_lines=max_bad_lines)
+        result["path"] = self._relative(resolved)
+        result["size_bytes"] = resolved.stat().st_size
+        return result
+
+    # ------------------------------------------------------------------
+    # Magic-byte type sniffing
+    # ------------------------------------------------------------------
+    def sniff_file_type(
+        self, path: str | os.PathLike[str]
+    ) -> dict[str, Any]:
+        """Detect a file's real type from its magic bytes.
+
+        Recognises PNG/JPEG/GIF/PDF/ZIP/gzip/SQLite/ELF/BMP/WebP/WAV/
+        MP3/TAR (``ustar`` at offset 257) and more, falling back to a
+        text heuristic and then ``"unknown"``. The detected type is
+        compared against the type claimed by the file extension
+        (ZIP-family extensions such as ``docx`` count as ``zip``);
+        disagreement sets ``mismatch``. The first 16 bytes are
+        returned as ``magic_hex`` for evidence.
+        """
+        resolved = self._require_file(path)
+        with resolved.open("rb") as fh:
+            sample = fh.read(1024)
+        result = sniff_bytes(sample, resolved.suffix)
+        result["path"] = self._relative(resolved)
+        result["size_bytes"] = resolved.stat().st_size
+        return result
+
+    # ------------------------------------------------------------------
+    # Content search
+    # ------------------------------------------------------------------
+    def search_content(
+        self,
+        pattern: str,
+        path: str | os.PathLike[str] = ".",
+        regex: bool = False,
+        ignore_case: bool = False,
+        context_lines: int = 0,
+        max_matches: int = 100,
+    ) -> dict[str, Any]:
+        """Grep-like search over sandboxed text files.
+
+        *path* may be a single file or a directory scanned
+        recursively. Binary files are skipped and counted. Each
+        match reports its sandbox-relative path, 1-based line
+        number, the line text, and up to *context_lines* lines of
+        context on each side (never crossing file boundaries). At
+        most *max_matches* matches are returned; ``total_matches``
+        counts every match and ``truncated`` flags when the cap cut
+        results off. An invalid regex raises
+        :class:`InvalidArgumentError`.
+        """
+        if context_lines < 0:
+            raise InvalidArgumentError("context_lines must be >= 0")
+        if max_matches < 1:
+            raise InvalidArgumentError("max_matches must be >= 1")
+        matcher = compile_search_matcher(pattern, regex=regex, ignore_case=ignore_case)
+        candidates = self._candidate_files(path)
+
+        matches: list[dict[str, Any]] = []
+        total_matches = 0
+        files_searched = 0
+        files_skipped_binary = 0
+        for resolved in candidates:
+            if self._sample_is_binary(resolved):
+                files_skipped_binary += 1
+                continue
+            _resolved, lines = self._read_lines(self._relative(resolved))
+            files_searched += 1
+            rel = self._relative(resolved)
+            for found in search_lines(lines, matcher, context_lines):
+                total_matches += 1
+                if len(matches) < max_matches:
+                    matches.append({"path": rel, **found})
+
+        return {
+            "pattern": pattern,
+            "regex": regex,
+            "ignore_case": ignore_case,
+            "matches": matches,
+            "match_count": len(matches),
+            "total_matches": total_matches,
+            "truncated": total_matches > len(matches),
+            "files_searched": files_searched,
+            "files_skipped_binary": files_skipped_binary,
+        }
+
+    # ------------------------------------------------------------------
+    # Near-duplicate detection
+    # ------------------------------------------------------------------
+    def find_near_duplicates(
+        self,
+        path: str | os.PathLike[str] = ".",
+        threshold: float = 0.8,
+        shingle_size: int = 3,
+    ) -> dict[str, Any]:
+        """Find text files that are near-duplicates of each other.
+
+        Each text file is reduced to its set of word shingles (see
+        :func:`word_shingles`); every pair whose Jaccard similarity
+        (see :func:`jaccard_similarity`) reaches *threshold* is
+        reported, sorted by descending similarity. Binary files are
+        skipped. Documents shorter than *shingle_size* words form a
+        single whole-document shingle; empty documents have no
+        shingles and can only pair at ``threshold == 0``.
+        """
+        if not isinstance(threshold, (int, float)) or isinstance(
+            threshold, bool
+        ):
+            raise InvalidArgumentError("threshold must be a number in [0, 1]")
+        if threshold < 0 or threshold > 1:
+            raise InvalidArgumentError("threshold must be in [0, 1]")
+        if shingle_size < 1:
+            raise InvalidArgumentError("shingle_size must be >= 1")
+        candidates = self._candidate_files(path)
+
+        documents: dict[str, set[tuple[str, ...]]] = {}
+        files_skipped_binary = 0
+        for resolved in candidates:
+            if self._sample_is_binary(resolved):
+                files_skipped_binary += 1
+                continue
+            _resolved, text, _encoding = self._read_text(
+                self._relative(resolved)
+            )
+            documents[self._relative(resolved)] = word_shingles(
+                text, shingle_size
+            )
+
+        pairs = near_duplicate_pairs(documents, float(threshold))
+        return {
+            "root": self._relative(self._resolve(path))
+            if self._resolve(path).is_dir()
+            else ".",
+            "threshold": float(threshold),
+            "shingle_size": shingle_size,
+            "file_count": len(documents),
+            "files_skipped_binary": files_skipped_binary,
+            "pairs": pairs,
+            "pair_count": len(pairs),
+        }
+
+    # ------------------------------------------------------------------
+    # Snapshots
+    # ------------------------------------------------------------------
+    def snapshot_directory(
+        self, path: str | os.PathLike[str] = "."
+    ) -> dict[str, Any]:
+        """Snapshot a directory tree: per-file size and SHA-256.
+
+        The result is a plain JSON-serializable dict whose
+        ``snapshot_id`` is the SHA-256 of the canonical file map, so
+        identical trees always produce identical snapshots. Feed two
+        snapshots to :meth:`diff_snapshots` to see what changed.
+        """
+        scan = self.scan_directory(path)
+        files: dict[str, dict[str, Any]] = {}
+        for entry in scan["files"]:
+            resolved = self._require_file(entry["path"])
+            files[entry["path"]] = {
+                "size_bytes": entry["size_bytes"],
+                "sha256": self._sha256(resolved),
+            }
+        return {
+            "root": scan["root"],
+            "file_count": len(files),
+            "total_size_bytes": sum(
+                entry["size_bytes"] for entry in files.values()
+            ),
+            "files": files,
+            "snapshot_id": canonical_snapshot_id(files),
+        }
+
+    def diff_snapshots(
+        self, old: dict[str, Any], new: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Diff two snapshots (plain dicts of the snapshot shape).
+
+        Reports added, removed, and changed paths, pairs removed
+        with added paths of identical SHA-256 as deterministic moves,
+        and counts unchanged files. Neither argument needs to come
+        from this analyst instance; any dict with a ``files`` mapping
+        of ``{size_bytes, sha256}`` entries works.
+        """
+        return diff_snapshot_dicts(old, new)
+
+    # ------------------------------------------------------------------
+    # CSV schema comparison
+    # ------------------------------------------------------------------
+    def compare_csv_schema(
+        self,
+        path_a: str | os.PathLike[str],
+        path_b: str | os.PathLike[str],
+    ) -> dict[str, Any]:
+        """Compare the schemas of two CSV files for drift.
+
+        Reuses :meth:`inspect_csv` on both files, then reports added,
+        removed, and common columns, common columns whose inferred
+        type changed (``retyped_columns``), both row counts, and
+        whether the schemas are identical.
+        """
+        info_a = self.inspect_csv(path_a)
+        info_b = self.inspect_csv(path_b)
+        return compare_schema_dicts(info_a, info_b)
+
+    # ------------------------------------------------------------------
+    # Audit reports
+    # ------------------------------------------------------------------
+    def audit_report(
+        self,
+        path: str | os.PathLike[str] = ".",
+        largest_n: int = 10,
+    ) -> dict[str, Any]:
+        """Audit a directory tree and return the report as a dict.
+
+        Combines a scan, per-file magic-byte sniffing, and exact
+        duplicate detection: file counts by extension and by detected
+        type, total size, the *largest_n* largest files, empty-file
+        count and list, the duplicate summary, and every extension
+        mismatch. The report is data only; nothing is written.
+        """
+        if largest_n < 0:
+            raise InvalidArgumentError("largest_n must be >= 0")
+        scan = self.scan_directory(path)
+        by_extension: Counter[str] = Counter()
+        by_type: Counter[str] = Counter()
+        mismatches: list[dict[str, Any]] = []
+        empty_files: list[str] = []
+        text_file_count = 0
+        binary_file_count = 0
+
+        for entry in scan["files"]:
+            by_extension[entry["extension"]] += 1
+            if entry["size_bytes"] == 0:
+                empty_files.append(entry["path"])
+            sniffed = self.sniff_file_type(entry["path"])
+            by_type[str(sniffed["detected_type"])] += 1
+            if sniffed["detected_type"] == "text":
+                text_file_count += 1
+            elif sniffed["detected_type"] != "empty":
+                binary_file_count += 1
+            if sniffed["mismatch"]:
+                mismatches.append(
+                    {
+                        "path": entry["path"],
+                        "detected_type": sniffed["detected_type"],
+                        "expected_from_extension": sniffed[
+                            "expected_from_extension"
+                        ],
+                        "extension": entry["extension"],
+                    }
+                )
+
+        largest = sorted(
+            scan["files"], key=lambda e: (-e["size_bytes"], e["path"])
+        )[:largest_n]
+        duplicates = self.find_duplicates(path)
+
+        return {
+            "root": scan["root"],
+            "file_count": scan["file_count"],
+            "total_size_bytes": scan["total_size_bytes"],
+            "by_extension": dict(
+                sorted(by_extension.items(), key=lambda kv: (-kv[1], kv[0]))
+            ),
+            "by_type": dict(
+                sorted(by_type.items(), key=lambda kv: (-kv[1], kv[0]))
+            ),
+            "largest_files": [
+                {
+                    "path": entry["path"],
+                    "size_bytes": entry["size_bytes"],
+                    "extension": entry["extension"],
+                }
+                for entry in largest
+            ],
+            "empty_file_count": len(empty_files),
+            "empty_files": sorted(empty_files),
+            "text_file_count": text_file_count,
+            "binary_file_count": binary_file_count,
+            "duplicates": {
+                "group_count": duplicates["group_count"],
+                "duplicate_file_count": duplicates["duplicate_file_count"],
+                "total_reclaimable_bytes": duplicates[
+                    "total_reclaimable_bytes"
+                ],
+                "duplicate_groups": duplicates["duplicate_groups"],
+            },
+            "sniff_mismatches": mismatches,
+            "sniff_mismatch_count": len(mismatches),
+        }
+
+    def audit_report_markdown(
+        self,
+        path: str | os.PathLike[str] = ".",
+        largest_n: int = 10,
+    ) -> str:
+        """Render :meth:`audit_report` as a Markdown string.
+
+        The Markdown is returned, never written to disk, preserving
+        the read-only guarantee.
+        """
+        return render_audit_markdown(self.audit_report(path, largest_n))
+
+    def audit_report_json(
+        self,
+        path: str | os.PathLike[str] = ".",
+        largest_n: int = 10,
+    ) -> str:
+        """Render :meth:`audit_report` as a JSON string (returned only)."""
+        return render_audit_json(self.audit_report(path, largest_n))
 
 
 def _json_type_name(value: Any) -> str:

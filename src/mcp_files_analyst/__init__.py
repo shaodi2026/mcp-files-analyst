@@ -14,14 +14,24 @@ from .errors import (
     UnknownToolError,
     UnsupportedFormatError,
 )
+from .sniff import sniff_bytes
+from .textkit import (
+    diff_snapshot_dicts,
+    jaccard_similarity,
+    word_shingles,
+)
 from .tools import call_tool, list_tools
 
-__version__ = "0.1.0"
+__version__ = "2.0.0"
 
 __all__ = [
     "FileAnalyst",
     "call_tool",
     "list_tools",
+    "word_shingles",
+    "jaccard_similarity",
+    "diff_snapshot_dicts",
+    "sniff_bytes",
     "AnalystError",
     "InvalidArgumentError",
     "NotADirectoryErrorAnalyst",

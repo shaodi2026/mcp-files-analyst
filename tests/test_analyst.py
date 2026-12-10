@@ -327,6 +327,16 @@ class TestToolInterface(AnalystTestCase):
                 "inspect_json",
                 "find_duplicates",
                 "stream_stats",
+                "inspect_log",
+                "inspect_markdown",
+                "inspect_jsonl",
+                "sniff_file_type",
+                "search_content",
+                "find_near_duplicates",
+                "snapshot_directory",
+                "diff_snapshots",
+                "compare_csv_schema",
+                "audit_report",
             ],
         )
         for tool in tools:

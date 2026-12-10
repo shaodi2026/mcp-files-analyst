@@ -1,0 +1,43 @@
+# mcp-files-analyst
+
+> 只读沙箱文件分析 MCP 工具库：给一个根目录，零依赖（Python 3.11+ 标准库）做目录扫描、文本/CSV/JSON/日志/Markdown/JSONL 内省、魔数类型嗅探、内容搜索、精确与近似去重、目录快照与差异、CSV 模式漂移和审计报告；结构上不能写、删、改名或执行任何东西，路径逃逸一律拒绝。Read-only sandboxed file-analysis MCP tools: scan, inspect, search, dedupe, snapshot and audit files inside one root — zero dependencies, and incapable of writing, deleting, or executing.
+
+## 快速上手
+
+- 安装：`pip install .`（或免安装直接跑：`PYTHONPATH=src python3 examples/demo.py`）
+- 三步接入：`FileAnalyst(root)` 建沙箱 → `call_tool(analyst, "audit_report", {})` 出审计 → `list_tools()` 取 JSON-Schema 工具目录接进 MCP 服务器或 Agent 工具循环
+- 完整演示：`PYTHONPATH=src python3 examples/demo.py`（含日志/Markdown/坏行 JSONL/伪装 PNG/近似重复/CSV 漂移的样本树）
+- 基准：`PYTHONPATH=src python3 benchmarks/bench.py`（种子化 2021 文件树）
+- 测试：`PYTHONPATH=src python3 -m unittest discover -s tests`（159 个 unittest，含随机暴力对照）
+
+## 核心能力
+
+- 沙箱目录扫描：大小/扩展名/修改时间/深度，max_depth 与 max_files 限流，逃逸符号链接跳过并报告
+- 文本内省：编码探测（UTF-8/UTF-8-SIG/UTF-16 BOM/GB18030 回退/二进制判定）、行数、首尾预览；流式统计 64 KiB 分块算字节/行/词频，大文件不整载入
+- CSV 内省：分隔符嗅探、列类型推断（integer/float/boolean/string/empty）、空值与数值 min/max/mean；CSV 模式对比报新增/删除/改型列与 identical_schema
+- JSON 内省：顶层结构、键路径（items[].meta.ok 式）、最大深度、节点计数；JSONL 逐行解析，坏行带行号报告不中断整批，键频与记录类型计数
+- 日志内省：DEBUG/INFO/WARN/ERROR/FATAL 分级计数（WARNING→WARN、CRITICAL→FATAL）、错误行行号、ISO 时间范围、is_log 启发式
+- Markdown 内省：ATX/Setext 标题大纲与分级计数、链接与图片提取（含外链计数）、围栏代码语言计数、词数
+- 魔数嗅探：PNG/JPEG/GIF/PDF/ZIP/gzip/SQLite/ELF/BMP/WebP/WAV/MP3/TAR(ustar@257) 等签名判定，与扩展名宣称类型比对报 mismatch（ZIP 家族 docx/jar/epub 按 zip 计）
+- 内容搜索：字面/正则、大小写不敏感、上下文行、匹配上限与 truncated 标记，跳过二进制文件
+- 去重：精确重复按大小分组后 SHA-256；近似重复按词 shingle 的 Jaccard 相似度（word_shingles/jaccard_similarity 纯函数公开，倒排索引生成候选对）
+- 快照与差异：每文件 size+SHA-256 与确定性 snapshot_id；diff 报 added/removed/changed 与同哈希 moved 配对（确定性配对），接受普通 dict
+- 审计报告：按扩展名/探测类型计数、最大文件、空文件、精确重复摘要、扩展名不一致清单；Markdown/JSON 渲染只返回字符串、绝不写盘
+- MCP 风格接口：list_tools() 给 name/description/inputSchema，call_tool() 严格参数校验，未知工具抛 UnknownToolError
+
+## 关键文件
+
+- `src/mcp_files_analyst/analyst.py`：FileAnalyst 沙箱与全部 16 个工具方法（只读打开，路径经 resolve + is_relative_to 校验）
+- `src/mcp_files_analyst/sniff.py`：魔数签名表、扩展名宣称映射、ZIP 家族与 mismatch 纯判定
+- `src/mcp_files_analyst/textkit.py`：shingle/Jaccard、日志/Markdown/JSONL 解析、搜索匹配、快照 diff、CSV 模式对比、审计渲染纯函数
+- `src/mcp_files_analyst/tools.py`：工具目录（JSON-Schema）与 call_tool 分发
+- `examples/demo.py`：确定性完整演示；`benchmarks/bench.py`：2021 文件种子基准
+- `tests/`：159 个 unittest（含 shingle/快照 diff/搜索三组随机暴力参考对照）
+
+## 方法口径
+
+- 安全模型：一切路径相对沙箱根解析，`../` 穿越、根外绝对路径、逃逸符号链接一律抛 SandboxViolationError；库不暴露任何写/删/改名/执行操作，报告类接口只返回 dict/str
+- 近似重复：小写词 token 的 k-shingle 集合 Jaccard；短于 k 的文档用整篇单 shingle，空文档为空集，两空集相似度定义为 1.0；候选对由倒排索引加长度过滤生成，结果与全对暴力扫描一致（测试随机对照锁定）
+- 快照 moved 配对：removed 与 added 按相同 SHA-256 分组，组内路径排序后顺序配对，完全确定性
+- 嗅探：签名按特异性排序判定，BMP 另验保留字节为零，TAR 验 257 偏移 ustar；空文件报 empty 且不算 mismatch，未知扩展名不判 mismatch
+- 基准数字为本机实测（2026-12-10，种子化工作负载，墙钟时间随机器变化）
